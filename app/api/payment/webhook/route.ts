@@ -8,9 +8,7 @@ export const runtime = "nodejs";
 let cachedPublicKey: string | null = null;
 
 async function getMonoPublicKey(forceRefresh = false) {
-  if (cachedPublicKey && !forceRefresh) {
-    return cachedPublicKey;
-  }
+  if (cachedPublicKey && !forceRefresh) return cachedPublicKey;
 
   const token = process.env.MONO_TOKEN;
   if (!token) throw new Error("MONO_TOKEN is missing");
@@ -29,9 +27,7 @@ async function getMonoPublicKey(forceRefresh = false) {
 
   const data = await response.json();
 
-  if (!data.key) {
-    throw new Error("Monobank public key is missing");
-  }
+  if (!data.key) throw new Error("Monobank public key is missing");
 
   cachedPublicKey = Buffer.from(data.key, "base64").toString("utf8");
   return cachedPublicKey;
@@ -46,10 +42,7 @@ function verifyMonoSignature(
   verifier.update(body);
   verifier.end();
 
-  return verifier.verify(
-    publicKey,
-    Buffer.from(signature, "base64")
-  );
+  return verifier.verify(publicKey, Buffer.from(signature, "base64"));
 }
 
 async function getInvoiceStatus(invoiceId: string) {
@@ -65,8 +58,7 @@ async function getInvoiceStatus(invoiceId: string) {
   );
 
   if (!response.ok) {
-    const errorText = await response.text();
-    console.error("MONO STATUS ERROR:", response.status, errorText);
+    console.error("MONO STATUS ERROR:", response.status);
     throw new Error("Failed to get invoice status");
   }
 
@@ -110,9 +102,94 @@ async function sendTelegramNotification(
   const result = await response.json();
 
   if (!response.ok || !result.ok) {
-    console.error("Telegram notification error:", result);
+    console.error("Telegram notification failed");
     throw new Error("Telegram notification failed");
   }
+}
+
+function normalizeEmail(email: string) {
+  return email.trim().toLowerCase();
+}
+
+function normalizePhone(phone: string) {
+  return phone.replace(/\D/g, "");
+}
+
+function hashSha256(value: string) {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+async function sendMetaPurchase(order: any, eventId: string) {
+  const accessToken = process.env.META_ACCESS_TOKEN;
+  const pixelId = process.env.META_PIXEL_ID;
+
+  if (!accessToken || !pixelId) {
+    throw new Error("Meta environment variables are missing");
+  }
+
+  const userData: Record<string, string[]> = {};
+
+  if (order.customer_email) {
+    const email = normalizeEmail(order.customer_email);
+    if (email) userData.em = [hashSha256(email)];
+  }
+
+  if (order.customer_phone) {
+    const phone = normalizePhone(order.customer_phone);
+    if (phone) userData.ph = [hashSha256(phone)];
+  }
+
+  const paidAt = order.paid_at
+    ? Math.floor(new Date(order.paid_at).getTime() / 1000)
+    : Math.floor(Date.now() / 1000);
+
+  const event = {
+    event_name: "Purchase",
+    event_time: paidAt,
+    event_id: eventId,
+    action_source: "website",
+    event_source_url: "https://www.avestan.com.ua/payment/result",
+    user_data: userData,
+    custom_data: {
+      currency: "UAH",
+      value: Number(order.amount) / 100,
+      order_id: String(order.invoice_id),
+      content_name: order.course_name,
+    },
+  };
+
+  const body: Record<string, any> = {
+    data: [event],
+  };
+
+  if (process.env.META_TEST_EVENT_CODE) {
+    body.test_event_code = process.env.META_TEST_EVENT_CODE;
+  }
+
+  const response = await fetch(
+    `https://graph.facebook.com/v25.0/${pixelId}/events?access_token=${encodeURIComponent(accessToken)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      cache: "no-store",
+    }
+  );
+
+  const result = await response.json();
+
+  if (!response.ok || result.error) {
+    console.error("Meta Purchase event failed:", {
+      status: response.status,
+      code: result.error?.code,
+      type: result.error?.type,
+    });
+    throw new Error("Meta Purchase event failed");
+  }
+
+  console.log("Meta Purchase event accepted:", {
+    eventsReceived: result.events_received,
+  });
 }
 
 export async function POST(request: Request) {
@@ -145,16 +222,10 @@ export async function POST(request: Request) {
 
     const webhook = JSON.parse(rawBody);
 
-    if (!webhook.invoiceId) {
+    if (!webhook.invoiceId || webhook.status !== "success") {
       return NextResponse.json({ ok: true });
     }
 
-    // Нас интересуют только успешные платежи.
-    if (webhook.status !== "success") {
-      return NextResponse.json({ ok: true });
-    }
-
-    // Получаем фактический статус счёта непосредственно у Monobank.
     const invoice = await getInvoiceStatus(webhook.invoiceId);
 
     if (
@@ -164,7 +235,6 @@ export async function POST(request: Request) {
       throw new Error("Invoice is not confirmed by Monobank");
     }
 
-    // Ищем соответствующий заказ в нашей базе.
     const { data: order, error: orderError } = await supabaseAdmin
       .from("orders")
       .select("*")
@@ -177,25 +247,19 @@ export async function POST(request: Request) {
     }
 
     if (!order) {
-      console.error("Order not found:", invoice.invoiceId);
+      console.error("Order not found");
       return NextResponse.json(
         { error: "Order not found" },
         { status: 404 }
       );
     }
 
-    // Сверяем reference, сумму и валюту с сохранённым заказом.
     if (
       invoice.reference !== order.reference ||
-      Number(invoice.amount) !== order.amount ||
-      Number(invoice.ccy) !== order.currency
+      Number(invoice.amount) !== Number(order.amount) ||
+      Number(invoice.ccy) !== Number(order.currency)
     ) {
-      console.error("Payment data mismatch:", {
-        invoiceId: invoice.invoiceId,
-        referenceMatches: invoice.reference === order.reference,
-        amountMatches: Number(invoice.amount) === order.amount,
-        currencyMatches: Number(invoice.ccy) === order.currency,
-      });
+      console.error("Payment data mismatch");
 
       return NextResponse.json(
         { error: "Payment data mismatch" },
@@ -203,12 +267,13 @@ export async function POST(request: Request) {
       );
     }
 
-    // Обновляем статус заказа.
+    const paidAt = order.paid_at || new Date().toISOString();
+
     const { error: updateError } = await supabaseAdmin
       .from("orders")
       .update({
         status: "success",
-        paid_at: new Date().toISOString(),
+        paid_at: paidAt,
         updated_at: new Date().toISOString(),
       })
       .eq("invoice_id", invoice.invoiceId);
@@ -218,36 +283,77 @@ export async function POST(request: Request) {
       throw new Error("Could not update order");
     }
 
-    // Атомарно забираем право отправить Telegram-уведомление.
-    // Повторный webhook не сможет забрать уже обработанный заказ.
-    const { data: claimedOrder, error: claimError } = await supabaseAdmin
-      .from("orders")
-      .update({ telegram_sent: true })
-      .eq("invoice_id", invoice.invoiceId)
-      .eq("telegram_sent", false)
-      .select("invoice_id")
-      .maybeSingle();
+    const failures: string[] = [];
 
-    if (claimError) {
-      console.error("Telegram claim error:", claimError);
-      throw new Error("Could not claim Telegram notification");
-    }
-
-    // Уведомление уже отправляется или было отправлено ранее.
-    if (!claimedOrder) {
-      return NextResponse.json({ ok: true });
-    }
-
-    try {
-      await sendTelegramNotification(invoice, order.course_name);
-    } catch (telegramError) {
-      // Разрешаем повторную попытку, если Telegram явно сообщил об ошибке.
+    // Telegram обробляється незалежно від Meta.
+    const { data: telegramClaim, error: telegramClaimError } =
       await supabaseAdmin
         .from("orders")
-        .update({ telegram_sent: false })
-        .eq("invoice_id", invoice.invoiceId);
+        .update({ telegram_sent: true })
+        .eq("invoice_id", invoice.invoiceId)
+        .eq("telegram_sent", false)
+        .select("invoice_id")
+        .maybeSingle();
 
-      throw telegramError;
+    if (telegramClaimError) {
+      console.error("Telegram claim error:", telegramClaimError);
+      failures.push("Telegram claim");
+    } else if (telegramClaim) {
+      try {
+        await sendTelegramNotification(invoice, order.course_name);
+      } catch (error) {
+        await supabaseAdmin
+          .from("orders")
+          .update({ telegram_sent: false })
+          .eq("invoice_id", invoice.invoiceId);
+
+        console.error("Telegram send error:", error);
+        failures.push("Telegram send");
+      }
+    }
+
+    // Стабільний event_id для повторних webhook-повідомлень.
+    const eventId = crypto
+      .createHash("sha256")
+      .update(`avesta-purchase-${invoice.invoiceId}`)
+      .digest("hex");
+
+    // Атомарно забираємо право відправити Purchase у Meta.
+    const { data: purchaseClaim, error: purchaseClaimError } =
+      await supabaseAdmin
+        .from("orders")
+        .update({
+          purchase_sent: true,
+          purchase_event_id: eventId,
+        })
+        .eq("invoice_id", invoice.invoiceId)
+        .eq("purchase_sent", false)
+        .select("invoice_id")
+        .maybeSingle();
+
+    if (purchaseClaimError) {
+      console.error("Meta purchase claim error:", purchaseClaimError);
+      failures.push("Meta claim");
+    } else if (purchaseClaim) {
+      try {
+        await sendMetaPurchase(
+          { ...order, paid_at: paidAt },
+          eventId
+        );
+      } catch (error) {
+        // Дозволяємо повторну спробу, якщо Meta повернула помилку.
+        await supabaseAdmin
+          .from("orders")
+          .update({ purchase_sent: false })
+          .eq("invoice_id", invoice.invoiceId);
+
+        console.error("Meta Purchase send error:", error);
+        failures.push("Meta send");
+      }
+    }
+
+    if (failures.length > 0) {
+      throw new Error(`Notification failures: ${failures.join(", ")}`);
     }
 
     return NextResponse.json({ ok: true });
