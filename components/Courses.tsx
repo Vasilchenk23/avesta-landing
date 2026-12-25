@@ -1,3 +1,4 @@
+
 "use client";
 
 import { FormEvent, useState } from "react";
@@ -8,6 +9,7 @@ type CustomerForm = {
   phone: string;
   telegram: string;
   email: string;
+  comment: string;
 };
 
 export default function Courses() {
@@ -26,6 +28,7 @@ export default function Courses() {
       phone: "",
       telegram: "",
       email: "",
+      comment: "",
     });
 
   const selectedCourse = courses.find(
@@ -91,6 +94,7 @@ export default function Courses() {
               phone,
               telegram,
               email,
+              comment: customer.comment.trim(),
             },
           }),
         }
@@ -326,6 +330,24 @@ export default function Courses() {
                   placeholder="name@example.com"
                   autoComplete="email"
                   required
+                />
+              </label>
+
+              <label className="payment-modal__field">
+                <span>
+                  Коментар (необов&apos;язково)
+                </span>
+
+                <textarea
+                  value={customer.comment}
+                  onChange={(event) =>
+                    setCustomer({
+                      ...customer,
+                      comment: event.target.value,
+                    })
+                  }
+                  placeholder="Ваш коментар або побажання"
+                  rows={3}
                 />
               </label>
 

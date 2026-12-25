@@ -1,4 +1,8 @@
+
 import { NextResponse } from "next/server";
+import { supabaseAdmin } from "@/lib/supabase-admin";
+
+export const runtime = "nodejs";
 
 const courses = {
   1: {
@@ -29,6 +33,7 @@ async function sendNewOrderToTelegram({
   phone,
   telegram,
   email,
+  comment,
 }: {
   invoiceId: string;
   courseName: string;
@@ -37,6 +42,7 @@ async function sendNewOrderToTelegram({
   phone: string;
   telegram: string;
   email: string;
+  comment: string;
 }) {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
@@ -60,31 +66,39 @@ async function sendNewOrderToTelegram({
     `📞 Телефон: ${phone}`,
     `✈️ Telegram: ${telegram}`,
     `📧 Email: ${email}`,
+    `💬 Коментар: ${comment || "Не залишено"}`,
     "",
     "Статус: очікує оплату",
     `Invoice ID: ${invoiceId}`,
   ].join("\n");
 
-  const response = await fetch(
-    `https://api.telegram.org/bot${botToken}/sendMessage`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: message,
-      }),
+  try {
+    const response = await fetch(
+      `https://api.telegram.org/bot${botToken}/sendMessage`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: message,
+        }),
+      }
+    );
+
+    const result = await response.json();
+
+    if (!response.ok || !result.ok) {
+      console.error(
+        "Telegram new order notification error:",
+        result
+      );
     }
-  );
-
-  if (!response.ok) {
-    const errorText = await response.text();
-
+  } catch (error) {
     console.error(
-      "Telegram new order notification error:",
-      errorText
+      "Telegram notification request failed:",
+      error
     );
   }
 }
@@ -113,20 +127,19 @@ export async function POST(request: Request) {
       .trim()
       .toLowerCase();
 
-    // Проверяем курс
+    const comment = String(
+      body.customer?.comment || ""
+    ).trim();
 
-    if (!courseId || !(courseId in courses)) {
+    if (
+      !courseId ||
+      !(courseId in courses)
+    ) {
       return NextResponse.json(
-        {
-          error: "Невідомий курс",
-        },
-        {
-          status: 400,
-        }
+        { error: "Невідомий курс" },
+        { status: 400 }
       );
     }
-
-    // Проверяем обязательные контакты
 
     if (!name || !phone || !telegram || !email) {
       return NextResponse.json(
@@ -134,13 +147,9 @@ export async function POST(request: Request) {
           error:
             "Необхідно вказати ім'я, телефон, Telegram та Email",
         },
-        {
-          status: 400,
-        }
+        { status: 400 }
       );
     }
-
-    // Telegram должен быть указан как @username
 
     if (
       !telegram.startsWith("@") ||
@@ -151,44 +160,33 @@ export async function POST(request: Request) {
           error:
             "Вкажіть Telegram нікнейм у форматі @username",
         },
-        {
-          status: 400,
-        }
+        { status: 400 }
       );
     }
-
-    // Проверяем Email
 
     const emailIsValid =
       /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 
     if (!emailIsValid) {
       return NextResponse.json(
-        {
-          error: "Некоректний Email",
-        },
-        {
-          status: 400,
-        }
+        { error: "Некоректний Email" },
+        { status: 400 }
       );
     }
-
-    // Ограничиваем длину данных
 
     if (
       name.length > 100 ||
       phone.length > 50 ||
       telegram.length > 100 ||
-      email.length > 200
+      email.length > 200 ||
+      comment.length > 1000
     ) {
       return NextResponse.json(
         {
           error:
-            "Контактні дані занадто довгі",
+            "Контактні дані або коментар занадто довгі",
         },
-        {
-          status: 400,
-        }
+        { status: 400 }
       );
     }
 
@@ -205,16 +203,12 @@ export async function POST(request: Request) {
           error:
             "Платіжна система не налаштована",
         },
-        {
-          status: 500,
-        }
+        { status: 500 }
       );
     }
 
     const reference =
       `course-${courseId}-${crypto.randomUUID()}`;
-
-    // Создаём invoice Monobank
 
     const monoResponse = await fetch(
       "https://api.monobank.ua/api/merchant/invoice/create",
@@ -259,9 +253,7 @@ export async function POST(request: Request) {
           error:
             "Не вдалося створити платіж",
         },
-        {
-          status: monoResponse.status,
-        }
+        { status: monoResponse.status }
       );
     }
 
@@ -276,13 +268,43 @@ export async function POST(request: Request) {
           error:
             "Некоректна відповідь платіжної системи",
         },
-        {
-          status: 500,
-        }
+        { status: 500 }
       );
     }
 
-    // Отправляем данные заказа в Telegram
+    const { error: orderError } =
+      await supabaseAdmin
+        .from("orders")
+        .insert({
+          invoice_id: data.invoiceId,
+          reference,
+          course_id: courseId,
+          course_name: course.name,
+          amount: course.price,
+          currency: 980,
+          status: "pending",
+
+          customer_name: name,
+          customer_phone: phone,
+          customer_telegram: telegram,
+          customer_email: email,
+          customer_comment: comment || null,
+        });
+
+    if (orderError) {
+      console.error(
+        "Order save error:",
+        orderError
+      );
+
+      return NextResponse.json(
+        {
+          error:
+            "Не вдалося зберегти замовлення",
+        },
+        { status: 500 }
+      );
+    }
 
     await sendNewOrderToTelegram({
       invoiceId: data.invoiceId,
@@ -292,6 +314,7 @@ export async function POST(request: Request) {
       phone,
       telegram,
       email,
+      comment,
     });
 
     return NextResponse.json({
@@ -309,9 +332,7 @@ export async function POST(request: Request) {
         error:
           "Помилка створення платежу",
       },
-      {
-        status: 500,
-      }
+      { status: 500 }
     );
   }
 }

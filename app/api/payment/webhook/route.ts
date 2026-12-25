@@ -1,261 +1,97 @@
+﻿
 import { NextResponse } from "next/server";
 import crypto from "crypto";
+import { supabaseAdmin } from "@/lib/supabase-admin";
+
+export const runtime = "nodejs";
 
 let cachedPublicKey: string | null = null;
 
-const courses = {
-  1: {
-    name: "Структура Зодіаку",
-    price: 99900,
-  },
-  2: {
-    name: "Знаки Зодіаку",
-    price: 99900,
-  },
-  3: {
-    name: "Планети",
-    price: 132000,
-  },
-  4: {
-    name: "Кармічний",
-    price: 132000,
-  },
-} as const;
+async function getMonoPublicKey(forceRefresh = false) {
+  if (cachedPublicKey && !forceRefresh) return cachedPublicKey;
 
-/*
-  Получаем публичный ключ Monobank.
-  Он нужен для проверки подписи webhook.
-*/
-async function getMonoPublicKey(
-  forceRefresh = false
-) {
-  if (
-    cachedPublicKey &&
-    !forceRefresh
-  ) {
-    return cachedPublicKey;
-  }
-
-  const token =
-    process.env.MONO_TOKEN;
-
-  if (!token) {
-    throw new Error(
-      "MONO_TOKEN is missing"
-    );
-  }
+  const token = process.env.MONO_TOKEN;
+  if (!token) throw new Error("MONO_TOKEN is missing");
 
   const response = await fetch(
     "https://api.monobank.ua/api/merchant/pubkey",
     {
-      method: "GET",
-
-      headers: {
-        "X-Token": token,
-      },
-
+      headers: { "X-Token": token },
       cache: "no-store",
     }
   );
 
   if (!response.ok) {
-    throw new Error(
-      `Failed to get Monobank public key: ${response.status}`
-    );
+    throw new Error("Failed to get Monobank public key");
   }
 
-  const data =
-    await response.json();
+  const data = await response.json();
 
-  if (!data.key) {
-    throw new Error(
-      "Monobank public key is missing"
-    );
-  }
+  if (!data.key) throw new Error("Monobank public key is missing");
 
-  cachedPublicKey = Buffer.from(
-    data.key,
-    "base64"
-  ).toString("utf8");
-
+  cachedPublicKey = Buffer.from(data.key, "base64").toString("utf8");
   return cachedPublicKey;
 }
 
-/*
-  Проверяем, что webhook действительно
-  пришёл от Monobank.
-*/
 function verifyMonoSignature(
   body: string,
   signature: string,
   publicKey: string
 ) {
-  const verifier =
-    crypto.createVerify("SHA256");
-
+  const verifier = crypto.createVerify("SHA256");
   verifier.update(body);
   verifier.end();
 
-  return verifier.verify(
-    publicKey,
-    Buffer.from(
-      signature,
-      "base64"
-    )
-  );
+  return verifier.verify(publicKey, Buffer.from(signature, "base64"));
 }
 
-/*
-  После webhook дополнительно спрашиваем
-  Monobank о состоянии invoice.
-*/
-async function getInvoiceStatus(
-  invoiceId: string
-) {
-  const token =
-    process.env.MONO_TOKEN;
-
-  if (!token) {
-    throw new Error(
-      "MONO_TOKEN is missing"
-    );
-  }
+async function getInvoiceStatus(invoiceId: string) {
+  const token = process.env.MONO_TOKEN;
+  if (!token) throw new Error("MONO_TOKEN is missing");
 
   const response = await fetch(
-    `https://api.monobank.ua/api/merchant/invoice/status?invoiceId=${encodeURIComponent(
-      invoiceId
-    )}`,
+    `https://api.monobank.ua/api/merchant/invoice/status?invoiceId=${encodeURIComponent(invoiceId)}`,
     {
-      method: "GET",
-
-      headers: {
-        "X-Token": token,
-      },
-
+      headers: { "X-Token": token },
       cache: "no-store",
     }
   );
 
   if (!response.ok) {
-    const errorText =
-      await response.text();
-
-    console.error(
-      "MONO STATUS ERROR:",
-      response.status,
-      errorText
-    );
-
-    throw new Error(
-      "Failed to get invoice status"
-    );
+    console.error("MONO STATUS ERROR:", response.status);
+    throw new Error("Failed to get invoice status");
   }
 
   return response.json();
 }
 
-/*
-  Отправляем сообщение только
-  после подтверждённой успешной оплаты.
-*/
 async function sendTelegramNotification(
-  invoice: any
+  invoice: any,
+  courseName: string
 ) {
-  const botToken =
-    process.env.TELEGRAM_BOT_TOKEN;
-
-  const chatId =
-    process.env.TELEGRAM_CHAT_ID;
+  const botToken = process.env.TELEGRAM_BOT_TOKEN;
+  const chatId = process.env.TELEGRAM_CHAT_ID;
 
   if (!botToken || !chatId) {
-    throw new Error(
-      "Telegram environment variables are missing"
-    );
+    throw new Error("Telegram environment variables are missing");
   }
 
-  const amount =
-    Number(invoice.amount || 0);
-
-  const amountInUah =
-    amount / 100;
-
-  /*
-    При создании платежа мы записываем:
-
-    course-3-xxxxxxxx
-
-    Поэтому здесь можем определить,
-    какой именно курс был оплачен.
-  */
-  const reference =
-    String(invoice.reference || "");
-
-  const match =
-    reference.match(
-      /^course-(\d+)-/
-    );
-
-  const courseId = match
-    ? Number(match[1])
-    : 0;
-
-  const course =
-    courseId &&
-    courseId in courses
-      ? courses[
-          courseId as keyof typeof courses
-        ]
-      : null;
-
-  const courseName =
-    course?.name ||
-    "Курс AVESTA";
-
-  /*
-    Если курс определился,
-    дополнительно проверяем сумму.
-  */
-  if (
-    course &&
-    course.price !== amount
-  ) {
-    console.error(
-      "PAYMENT AMOUNT MISMATCH:",
-      {
-        invoiceId:
-          invoice.invoiceId,
-        courseId,
-        expected:
-          course.price,
-        received:
-          amount,
-      }
-    );
-
-    throw new Error(
-      "Payment amount mismatch"
-    );
-  }
+  const amountInUah = Number(invoice.amount) / 100;
 
   const message = [
-  "✅ ЗАМОВЛЕННЯ УСПІШНО ОПЛАЧЕНО",
-  "",
-  `Курс: ${courseName}`,
-  `Сума: ${amountInUah} грн`,
-  "",
-  `Invoice ID: ${invoice.invoiceId || "—"}`,
-].join("\n");
+    "✅ ЗАМОВЛЕННЯ AVESTA УСПІШНО ОПЛАЧЕНО",
+    "",
+    `Курс: ${courseName}`,
+    `Сума: ${amountInUah} грн`,
+    "",
+    `Invoice ID: ${invoice.invoiceId}`,
+  ].join("\n");
 
   const response = await fetch(
     `https://api.telegram.org/bot${botToken}/sendMessage`,
     {
       method: "POST",
-
-      headers: {
-        "Content-Type":
-          "application/json",
-      },
-
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         chat_id: chatId,
         text: message,
@@ -263,192 +99,270 @@ async function sendTelegramNotification(
     }
   );
 
-  if (!response.ok) {
-    const errorText =
-      await response.text();
+  const result = await response.json();
 
-    console.error(
-      "Telegram payment notification error:",
-      errorText
-    );
-
-    throw new Error(
-      "Telegram notification failed"
-    );
+  if (!response.ok || !result.ok) {
+    console.error("Telegram notification failed");
+    throw new Error("Telegram notification failed");
   }
 }
 
-export async function POST(
-  request: Request
-) {
+function normalizeEmail(email: string) {
+  return email.trim().toLowerCase();
+}
+
+function normalizePhone(phone: string) {
+  return phone.replace(/\D/g, "");
+}
+
+function hashSha256(value: string) {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+async function sendMetaPurchase(order: any, eventId: string) {
+  const accessToken = process.env.META_ACCESS_TOKEN;
+  const pixelId = process.env.META_PIXEL_ID;
+
+  if (!accessToken || !pixelId) {
+    throw new Error("Meta environment variables are missing");
+  }
+
+  const userData: Record<string, string[]> = {};
+
+  if (order.customer_email) {
+    const email = normalizeEmail(order.customer_email);
+    if (email) userData.em = [hashSha256(email)];
+  }
+
+  if (order.customer_phone) {
+    const phone = normalizePhone(order.customer_phone);
+    if (phone) userData.ph = [hashSha256(phone)];
+  }
+
+  const paidAt = order.paid_at
+    ? Math.floor(new Date(order.paid_at).getTime() / 1000)
+    : Math.floor(Date.now() / 1000);
+
+  const event = {
+    event_name: "Purchase",
+    event_time: paidAt,
+    event_id: eventId,
+    action_source: "website",
+    event_source_url: "https://www.avestan.com.ua/payment/result",
+    user_data: userData,
+    custom_data: {
+      currency: "UAH",
+      value: Number(order.amount) / 100,
+      order_id: String(order.invoice_id),
+      content_name: order.course_name,
+    },
+  };
+
+  const body: Record<string, any> = {
+    data: [event],
+  };
+
+  if (process.env.META_TEST_EVENT_CODE) {
+    body.test_event_code = process.env.META_TEST_EVENT_CODE;
+  }
+
+  const response = await fetch(
+    `https://graph.facebook.com/v25.0/${pixelId}/events?access_token=${encodeURIComponent(accessToken)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      cache: "no-store",
+    }
+  );
+
+  const result = await response.json();
+
+  if (!response.ok || result.error) {
+    console.error("Meta Purchase event failed:", {
+      status: response.status,
+      code: result.error?.code,
+      type: result.error?.type,
+    });
+    throw new Error("Meta Purchase event failed");
+  }
+
+  console.log("Meta Purchase event accepted:", {
+    eventsReceived: result.events_received,
+  });
+}
+
+export async function POST(request: Request) {
   try {
-    /*
-      Берём подпись Monobank.
-    */
-    const signature =
-      request.headers.get("x-sign");
+    const signature = request.headers.get("x-sign");
 
     if (!signature) {
-      console.error(
-        "MONO WEBHOOK: x-sign is missing"
-      );
-
       return NextResponse.json(
-        {
-          error:
-            "Invalid signature",
-        },
-        {
-          status: 401,
-        }
+        { error: "Invalid signature" },
+        { status: 401 }
       );
     }
 
-    /*
-      Для проверки подписи нужен
-      оригинальный body как текст.
-    */
-    const rawBody =
-      await request.text();
+    const rawBody = await request.text();
 
-    let publicKey =
-      await getMonoPublicKey();
+    let publicKey = await getMonoPublicKey();
+    let isValid = verifyMonoSignature(rawBody, signature, publicKey);
 
-    let isValid =
-      verifyMonoSignature(
-        rawBody,
-        signature,
-        publicKey
-      );
-
-    /*
-      Если ключ изменился,
-      получаем его ещё раз.
-    */
     if (!isValid) {
-      publicKey =
-        await getMonoPublicKey(true);
-
-      isValid =
-        verifyMonoSignature(
-          rawBody,
-          signature,
-          publicKey
-        );
+      publicKey = await getMonoPublicKey(true);
+      isValid = verifyMonoSignature(rawBody, signature, publicKey);
     }
 
     if (!isValid) {
-      console.error(
-        "MONO WEBHOOK: invalid signature"
-      );
-
       return NextResponse.json(
-        {
-          error:
-            "Invalid signature",
-        },
-        {
-          status: 401,
-        }
+        { error: "Invalid signature" },
+        { status: 401 }
       );
     }
 
-    const webhook =
-      JSON.parse(rawBody);
+    const webhook = JSON.parse(rawBody);
 
-    console.log(
-      "MONO WEBHOOK VERIFIED:",
-      {
-        invoiceId:
-          webhook.invoiceId,
-        status:
-          webhook.status,
-        amount:
-          webhook.amount,
-        modifiedDate:
-          webhook.modifiedDate,
-      }
-    );
+    if (!webhook.invoiceId || webhook.status !== "success") {
+      return NextResponse.json({ ok: true });
+    }
 
-    /*
-      Telegram отправляем ТОЛЬКО
-      при успешной оплате.
-    */
+    const invoice = await getInvoiceStatus(webhook.invoiceId);
+
     if (
-      webhook.status === "success" &&
-      webhook.invoiceId
+      invoice.status !== "success" ||
+      invoice.invoiceId !== webhook.invoiceId
     ) {
-      const invoice =
-        await getInvoiceStatus(
-          webhook.invoiceId
-        );
+      throw new Error("Invoice is not confirmed by Monobank");
+    }
 
-      /*
-        Ещё раз проверяем статус
-        непосредственно через Monobank.
-      */
-      if (
-        invoice.status !== "success"
-      ) {
-        console.error(
-          "INVOICE STATUS IS NOT SUCCESS:",
-          invoice.status
-        );
+    const { data: order, error: orderError } = await supabaseAdmin
+      .from("orders")
+      .select("*")
+      .eq("invoice_id", invoice.invoiceId)
+      .maybeSingle();
 
-        return NextResponse.json(
-          {
-            error:
-              "Payment is not successful",
-          },
-          {
-            status: 400,
-          }
-        );
-      }
+    if (orderError) {
+      console.error("Order lookup error:", orderError);
+      throw new Error("Could not find order");
+    }
 
-      /*
-        Проверяем Invoice ID.
-      */
-      if (
-        invoice.invoiceId !==
-        webhook.invoiceId
-      ) {
-        console.error(
-          "INVOICE ID MISMATCH"
-        );
-
-        return NextResponse.json(
-          {
-            error:
-              "Invoice mismatch",
-          },
-          {
-            status: 400,
-          }
-        );
-      }
-
-      await sendTelegramNotification(
-        invoice
+    if (!order) {
+      console.error("Order not found");
+      return NextResponse.json(
+        { error: "Order not found" },
+        { status: 404 }
       );
     }
 
-    return NextResponse.json({
-      ok: true,
-    });
+    if (
+      invoice.reference !== order.reference ||
+      Number(invoice.amount) !== Number(order.amount) ||
+      Number(invoice.ccy) !== Number(order.currency)
+    ) {
+      console.error("Payment data mismatch");
+
+      return NextResponse.json(
+        { error: "Payment data mismatch" },
+        { status: 400 }
+      );
+    }
+
+    const paidAt = order.paid_at || new Date().toISOString();
+
+    const { error: updateError } = await supabaseAdmin
+      .from("orders")
+      .update({
+        status: "success",
+        paid_at: paidAt,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("invoice_id", invoice.invoiceId);
+
+    if (updateError) {
+      console.error("Order update error:", updateError);
+      throw new Error("Could not update order");
+    }
+
+    const failures: string[] = [];
+
+    // Telegram обробляється незалежно від Meta.
+    const { data: telegramClaim, error: telegramClaimError } =
+      await supabaseAdmin
+        .from("orders")
+        .update({ telegram_sent: true })
+        .eq("invoice_id", invoice.invoiceId)
+        .eq("telegram_sent", false)
+        .select("invoice_id")
+        .maybeSingle();
+
+    if (telegramClaimError) {
+      console.error("Telegram claim error:", telegramClaimError);
+      failures.push("Telegram claim");
+    } else if (telegramClaim) {
+      try {
+        await sendTelegramNotification(invoice, order.course_name);
+      } catch (error) {
+        await supabaseAdmin
+          .from("orders")
+          .update({ telegram_sent: false })
+          .eq("invoice_id", invoice.invoiceId);
+
+        console.error("Telegram send error:", error);
+        failures.push("Telegram send");
+      }
+    }
+
+    // Стабільний event_id для повторних webhook-повідомлень.
+    const eventId = crypto
+      .createHash("sha256")
+      .update(`avesta-purchase-${invoice.invoiceId}`)
+      .digest("hex");
+
+    // Атомарно забираємо право відправити Purchase у Meta.
+    const { data: purchaseClaim, error: purchaseClaimError } =
+      await supabaseAdmin
+        .from("orders")
+        .update({
+          purchase_sent: true,
+          purchase_event_id: eventId,
+        })
+        .eq("invoice_id", invoice.invoiceId)
+        .eq("purchase_sent", false)
+        .select("invoice_id")
+        .maybeSingle();
+
+    if (purchaseClaimError) {
+      console.error("Meta purchase claim error:", purchaseClaimError);
+      failures.push("Meta claim");
+    } else if (purchaseClaim) {
+      try {
+        await sendMetaPurchase(
+          { ...order, paid_at: paidAt },
+          eventId
+        );
+      } catch (error) {
+        // Дозволяємо повторну спробу, якщо Meta повернула помилку.
+        await supabaseAdmin
+          .from("orders")
+          .update({ purchase_sent: false })
+          .eq("invoice_id", invoice.invoiceId);
+
+        console.error("Meta Purchase send error:", error);
+        failures.push("Meta send");
+      }
+    }
+
+    if (failures.length > 0) {
+      throw new Error(`Notification failures: ${failures.join(", ")}`);
+    }
+
+    return NextResponse.json({ ok: true });
   } catch (error) {
-    console.error(
-      "Webhook error:",
-      error
-    );
+    console.error("Webhook error:", error);
 
     return NextResponse.json(
-      {
-        error: "Webhook error",
-      },
-      {
-        status: 400,
-      }
+      { error: "Webhook processing failed" },
+      { status: 500 }
     );
   }
 }
